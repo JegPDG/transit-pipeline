@@ -55,9 +55,9 @@ def flatten_vehicle(entity):
     "trip_route_id": opt(vehicle.trip, "route_id"),
     "trip_direction_id": opt(vehicle.trip, "direction_id"),
 
-    "postion_latitude": opt(vehicle.position, "latitude"),
-    "postion_longitude": opt(vehicle.position, "longitude"),
-    "postion_bearing": opt(vehicle.position, "bearing"),
+    "position_latitude": opt(vehicle.position, "latitude"),
+    "position_longitude": opt(vehicle.position, "longitude"),
+    "position_bearing": opt(vehicle.position, "bearing"),
 
     "current_stop_sequence": opt(vehicle, "current_stop_sequence"),
     "current_status": opt(vehicle, "current_status"),

@@ -3,8 +3,12 @@ from confluent_kafka import Consumer, KafkaError, KafkaException
 from dotenv import load_dotenv
 import pyarrow.fs as pafs
 import pyarrow as pa
+import pyarrow.parquet as pq
+
 import sys
 import json
+import time
+from datetime import datetime, timezone
 
 load_dotenv()
 
@@ -16,7 +20,10 @@ S3_ENDPOINT = os.getenv("S3_ENDPOINT")
 S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY")
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY")
 S3_BUCKET = os.getenv("S3_BUCKET")
-TOPIC = os.getenv("TOPIC")
+
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "500"))
+FLUSH_SECONDS = int(os.getenv("FLUSH_SECONDS", "60"))
+
 
 
 def get_consumer():
@@ -41,43 +48,10 @@ def get_consumer():
 
   consumer.subscribe(topics)
 
-  records = []
-
   print(f"Subscribed to topics: {topics}. Waiting for messages...")
 
-  try:
-    while True:
-      # 4. Poll for new messages (timeout in seconds)
-      msg = consumer.poll(timeout=1.0)
-      
-      if msg is None:
-        continue
-      
-      if msg.error():
-        if msg.error().code() == KafkaError._PARTITION_EOF:
-            # End of partition event (not a hard error)
-            sys.stderr.write(f'%% {msg.topic()} [{msg.partition()}] reached end at offset {msg.offset()}\n')
-        elif msg.error():
-            raise KafkaException(msg.error())
-      else:
-        # 5. Process the message
-        key = msg.key().decode('utf-8') if msg.key() else None
-        value = msg.value().decode('utf-8') if msg.value() else None
-        print(f"Received message: Key={key}, Value={value} from Partition={msg.partition()}")
+  return consumer
 
-      record = json.loads(msg.value())   # JSON string -> dict
-      records.append(record)   
-
-  except KeyboardInterrupt:
-      print("\nAborted by user.")
-      
-  finally:
-      # 6. Close the consumer down cleanly to trigger a rebalance immediately
-      print("Closing consumer...")
-      consumer.close()
-
-
-s3 = pafs.S3FileSystem(region="us-east-1")
 
 def get_filesystem():
 
@@ -88,19 +62,110 @@ def get_filesystem():
     scheme="http",                        # Use "http" if MinIO doesn't have an SSL cert configured
   )
 
-  info = minio_fs.get_file_info("public-transit")
-  print(info)
+  return minio_fs
+  # info = minio_fs.get_file_info("public-transit")
+  # print(info)
 
 
-def write_batch(records):
+def write_batch(records, fs):
 
   # Table from records 
-  table = pa.Table.from_pylist(records)
+  SCHEMA = pa.schema([
+    pa.field("entity_id", pa.string()),
+
+    pa.field("vehicle_id", pa.string()),
+    pa.field("vehicle_label", pa.string()),
+
+    pa.field("trip_id", pa.string()),
+    pa.field("trip_start_time", pa.string()),
+    pa.field("trip_start_date", pa.string()),
+    pa.field("trip_schedule_relationship", pa.int32()),
+    pa.field("trip_route_id", pa.string()),
+    pa.field("trip_direction_id", pa.int32()),
+
+    pa.field("position_latitude", pa.float64()),
+    pa.field("position_longitude", pa.float64()),
+    pa.field("position_bearing", pa.float64()),
+
+    pa.field("current_stop_sequence", pa.int32()),
+    pa.field("current_status", pa.int32()),
+    pa.field("timestamp", pa.int64()),
+    pa.field("stop_id", pa.string()),
+
+    pa.field("occupancy_status", pa.int32()),
+    pa.field("occupancy_percentage", pa.int32()),
+  ])
 
 
+  table = pa.Table.from_pylist(records, schema=SCHEMA)
+
+  # Create a date and time 
+  date_now = datetime.now(timezone.utc)
+  day_now = date_now.strftime("%Y-%m-%d")
+  hour_now = date_now.strftime("%H")
+
+  num_rows = table.num_rows
+  table = table.append_column("date", pa.array([day_now] * num_rows, type=pa.string()))
+  table = table.append_column("hour", pa.array([hour_now] * num_rows, type=pa.string()))
+
+
+  pq.write_to_dataset(
+    table,
+    root_path=f"{S3_BUCKET}/vehicle_positions",
+    partition_cols=["date", "hour"],
+    filesystem= fs,
+    existing_data_behavior="overwrite_or_ignore",
+    allow_bucket_creation=True,
+  )
+
+
+  print(f"datetime: {date_now}, day: {day_now}, time:{hour_now}")
+
+
+def main():
+  consumer = get_consumer()
+
+  fs = get_filesystem()
+
+  buffer = []
+  last_flush = time.time()
+
+  try:
+    while True:
+        # TODO:
+        msg = consumer.poll(1.0)
+        if msg is not None:
+           if msg.error():
+              print(msg.error())
+              # continue
+           
+           else:
+              message = json.loads(msg.value())
+              buffer.append(message)
+
+        size_reached = len(buffer) >= BATCH_SIZE
+        time_reached = time.time() - last_flush >= FLUSH_SECONDS
+
+        if buffer and  (size_reached or time_reached):
+          print(f"would write {len(buffer)} records")   # write_batch goes here later
+          print("Reached Flushing")
+          write_batch(buffer, fs)
+          consumer.commit(asynchronous=False) 
+          buffer = []
+          last_flush = time.time()
+
+        # raise NotImplementedError
+    
+  except KeyboardInterrupt:
+      pass
   
+  finally:
+      # TODO: what should happen to anything still sitting in `buffer`
+      # when the loop exits (e.g. you hit Ctrl+C)? Should it be written
+      # before the program exits, or is it safe to just drop it?
+      print("Closing consumer")
+      consumer.close()
 
-
-
-
+if __name__ == "__main__":
+    main()
   
