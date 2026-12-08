@@ -115,7 +115,7 @@ def write_batch(records, fs):
     partition_cols=["date", "hour"],
     filesystem= fs,
     existing_data_behavior="overwrite_or_ignore",
-    allow_bucket_creation=True,
+    # allow_bucket_creation=True,
   )
 
 
